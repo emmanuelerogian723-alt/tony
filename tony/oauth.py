@@ -224,12 +224,41 @@ def is_configured(spec: AppSpec) -> bool:
     return spec.auth.type in {"api_key", "bearer", "basic", "custom"}
 
 
-def redirect_uri(spec: AppSpec) -> str:
-    return f"{settings.base_url}/oauth/callback"
+def public_base(request: Any = None) -> str:
+    """The public origin callbacks must come back to.
+
+    TONY_BASE_URL wins when it is set. Otherwise derive it from the request
+    itself: behind a proxy that is the only way to know the real scheme and
+    host, and hardcoding localhost means every provider rejects the callback
+    with redirect_uri_mismatch.
+    """
+    configured = (os.getenv("TONY_BASE_URL", "") or "").strip().rstrip("/")
+    if configured:
+        return configured
+    if request is not None:
+        try:
+            proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+            host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip() \
+                or request.headers.get("host", "")
+            if host:
+                scheme = proto or request.url.scheme or "https"
+                local = host.split(":")[0] in {"localhost", "127.0.0.1", "0.0.0.0"}
+                if not local and scheme == "http":
+                    scheme = "https"      # a provider will not accept an http callback
+                return f"{scheme}://{host}"
+        except Exception:
+            pass
+    return settings.base_url
+
+
+def redirect_uri(spec: AppSpec, request: Any = None) -> str:
+    """Exact callback URL. The value sent to the provider and the value used at
+    token exchange must be byte-identical, so it is stored with the session."""
+    return f"{public_base(request)}/oauth/callback"
 
 
 async def start_oauth(workspace_id: str, entity_id: str, spec: AppSpec, redirect_after: str = "/app",
-                      new_account: bool = False) -> tuple[str, str]:
+                      new_account: bool = False, request: Any = None) -> tuple[str, str]:
     """Create an auth session and return (session_id, authorization_url)."""
     cid, _secret = _client_creds(spec)
     if cid and not _secret:
@@ -242,6 +271,7 @@ async def start_oauth(workspace_id: str, entity_id: str, spec: AppSpec, redirect
         cid, _secret = await dynamic_client(spec)
     if not cid:
         raise OAuthError(f"{spec.name} is not ready for one-click sign-in yet.")
+    callback = redirect_uri(spec, request)
     state = secrets.token_urlsafe(24)
     verifier = secrets.token_urlsafe(48) if spec.auth.pkce else ""
     with session() as s:
@@ -253,6 +283,7 @@ async def start_oauth(workspace_id: str, entity_id: str, spec: AppSpec, redirect
             code_verifier=verifier,
             redirect_after=redirect_after or "/app",
             new_account=bool(new_account),
+            redirect_uri=callback,
         )
         s.add(row)
         s.flush()
@@ -260,7 +291,7 @@ async def start_oauth(workspace_id: str, entity_id: str, spec: AppSpec, redirect
 
     params = {
         "client_id": cid,
-        "redirect_uri": redirect_uri(spec),
+        "redirect_uri": callback,
         "response_type": "code",
         "state": state,
         "scope": " ".join(spec.auth.scopes),
@@ -269,12 +300,17 @@ async def start_oauth(workspace_id: str, entity_id: str, spec: AppSpec, redirect
     if spec.auth.pkce:
         challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
         params.update({"code_challenge": challenge, "code_challenge_method": "S256"})
-    query = "&".join(f"{k}={httpx.QueryParams({k: v})[k]}" for k, v in params.items() if v not in (None, ""))
+    # Proper percent-encoding. The old join pasted values in raw, so a scope list
+    # ("a b c") produced literal spaces and an unencoded redirect_uri — invalid
+    # URLs that stricter providers simply refuse.
+    from urllib.parse import urlencode
+
+    query = urlencode({k: v for k, v in params.items() if v not in (None, "")})
     authorize_url = f"{spec.auth.authorize_url}?{query}"
     return session_id, authorize_url
 
 
-async def complete_oauth(state: str, code: str) -> ConnectedAccount:
+async def complete_oauth(state: str, code: str, request: Any = None) -> ConnectedAccount:
     from .catalog import catalog
 
     with session() as s:
@@ -287,10 +323,11 @@ async def complete_oauth(state: str, code: str) -> ConnectedAccount:
         if spec is None:
             raise OAuthError("Unknown app in this authorization session.")
         cid, secret = _client_creds(spec)
+        callback = (getattr(pending, "redirect_uri", "") or "").strip() or redirect_uri(spec, request)
         payload = {
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": redirect_uri(spec),
+            "redirect_uri": callback,
             "client_id": cid,
             **(spec.auth.token_params or {}),
         }
@@ -408,6 +445,16 @@ def credentials_for(workspace_id: str, entity_id: str, spec: AppSpec,
 
 
 async def refresh_if_needed(account: ConnectedAccount, spec: AppSpec) -> None:
+    """Refresh an about-to-expire access token, and be honest about why it failed.
+
+    Three outcomes, not two:
+      * success            -> active
+      * the provider said no (invalid_grant / revoked / 401) -> needs_reauth
+      * we could not ask (network, 5xx, timeout) -> stay active, record it
+
+    Before this, a five-second provider outage wrote "expired" onto a perfectly
+    good connection and the user was told to reconnect for nothing.
+    """
     if not account.expires_at:
         return
     expires = account.expires_at
@@ -418,7 +465,9 @@ async def refresh_if_needed(account: ConnectedAccount, spec: AppSpec) -> None:
     creds = decrypt_json(account.credentials_enc)
     refresh = creds.get("refresh_token")
     if not refresh or not spec.auth.token_url:
-        account.status = "expired"
+        account.status = "needs_reauth"
+        account.last_error = ("This connection has no refresh token. It was authorised without "
+                              "offline access, so it dies when the first token expires. Reconnect it.")
         return
     cid, secret = _client_creds(spec)
     payload = {
@@ -427,17 +476,47 @@ async def refresh_if_needed(account: ConnectedAccount, spec: AppSpec) -> None:
         "client_id": cid,
         "client_secret": secret,
     }
-    async with httpx.AsyncClient(timeout=25) as client:
-        resp = await client.post(spec.auth.token_url, data=payload, headers={"Accept": "application/json"})
-    if resp.status_code >= 400:
-        account.status = "expired"
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            resp = await client.post(spec.auth.token_url, data=payload,
+                                     headers={"Accept": "application/json"})
+    except Exception as exc:                      # DNS, TLS, timeout: our problem, not theirs
+        account.last_error = f"Could not reach the token endpoint ({type(exc).__name__}). Will retry."
+        set_account_meta(account, last_refresh_attempt=datetime.now(timezone.utc).isoformat())
+        return                                    # status untouched: the connection is still good
+
+    if resp.status_code >= 500 or resp.status_code == 429:
+        account.last_error = f"Provider was unavailable (HTTP {resp.status_code}). Will retry."
+        set_account_meta(account, last_refresh_attempt=datetime.now(timezone.utc).isoformat())
         return
-    token_data = resp.json()
-    creds["access_token"] = token_data.get("access_token", creds.get("access_token"))
+
+    if resp.status_code >= 400:
+        # A real answer: the grant is gone and only the user can fix it.
+        body = (resp.text or "")[:200]
+        revoked = resp.status_code in {400, 401, 403}
+        account.status = "needs_reauth" if revoked else "expired"
+        account.last_error = f"Refresh refused (HTTP {resp.status_code}): {body}"
+        audit(account.workspace_id, account.entity_id, account.app_slug, "refresh_failed",
+              account.id, account_meta(account).get("identity", ""), account.last_error[:300])
+        return
+
+    try:
+        token_data = resp.json()
+    except ValueError:
+        account.last_error = "Token endpoint returned a non-JSON body."
+        return
+    if not token_data.get("access_token"):
+        account.last_error = f"Token endpoint returned no access token: {str(token_data)[:150]}"
+        return
+
+    creds["access_token"] = token_data["access_token"]
+    # Providers rotate refresh tokens; keeping the old one burns the connection
+    # on the next refresh.
     if token_data.get("refresh_token"):
         creds["refresh_token"] = token_data["refresh_token"]
     account.credentials_enc = encrypt_json(creds)
     account.status = "active"
+    account.last_error = ""
     set_account_meta(account, refreshed_at=datetime.now(timezone.utc).isoformat())
     audit(account.workspace_id, account.entity_id, account.app_slug, "refresh", account.id,
           account_meta(account).get("identity", ""), "access token refreshed")

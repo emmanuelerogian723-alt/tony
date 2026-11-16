@@ -393,7 +393,7 @@ async def oauth_callback(request: Request, code: str = "", state: str = "", erro
     if not bound or bound != state:
         return RedirectResponse("/app?connection=error&reason=Start+the+connection+again+from+Tony")
     try:
-        account = await complete_oauth(state, code)
+        account = await complete_oauth(state, code, request)
     except OAuthError as exc:
         return RedirectResponse(f"/app?connection=error&{urlencode({'reason': str(exc)})}")
     after = getattr(account, "_redirect_after", "") or ""

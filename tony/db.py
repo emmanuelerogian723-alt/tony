@@ -78,6 +78,8 @@ def _migrate(backend: str) -> None:
         "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scope_apps VARCHAR(800) DEFAULT ''",
         "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS mode VARCHAR(16) DEFAULT 'full'",
         "ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS new_account BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS redirect_uri VARCHAR(400) DEFAULT ''",
+        "ALTER TABLE connected_accounts ADD COLUMN IF NOT EXISTS last_error VARCHAR(300) DEFAULT ''",
         "ALTER TABLE read_pages ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0",
     ]
     if backend != "postgres":

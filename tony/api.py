@@ -470,6 +470,95 @@ async def refresh_connections(request: Request) -> dict[str, Any]:
     return result
 
 
+@router.get("/connections/{app_slug}/diagnose")
+def diagnose_connection(app_slug: str, request: Request) -> dict[str, Any]:
+    """Why a connect will or will not work, without leaking a single secret.
+
+    This is the endpoint that replaces guessing: it reports the exact callback
+    that will be sent to the provider, whether the client credentials exist, and
+    the state of any existing connection.
+    """
+    from . import oauth as _oauth
+
+    spec = catalog.get(app_slug)
+    if not spec:
+        raise HTTPException(404, detail="Unknown app")
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str, fix: str = "") -> None:
+        checks.append({"check": name, "ok": ok, "detail": detail, "fix": fix})
+
+    if spec.auth.type == "none":
+        add("auth", True, "This app needs no credentials.")
+        return {"app": spec.slug, "auth_type": "none", "ready": True, "checks": checks,
+                "callback": "", "provider_setup": ""}
+
+    if spec.auth.type != "oauth2":
+        add("auth", True, f"Connects with a pasted {spec.auth.type} credential, not a sign-in.",
+            f"POST /v1/connections/{spec.slug}/key")
+        return {"app": spec.slug, "auth_type": spec.auth.type, "ready": True, "checks": checks,
+                "callback": "", "provider_setup": spec.docs or ""}
+
+    callback = _oauth.redirect_uri(spec, request)
+    configured = bool((os.getenv("TONY_BASE_URL", "") or "").strip())
+    add("public origin", True,
+        f"Callback is {callback} (derived from the request; TONY_BASE_URL "
+        f"{'is set' if configured else 'is not set, so the host is taken from the live request'}).",
+        "Register this exact URL as an authorised redirect URI on the provider.")
+    add("https", callback.startswith("https://") or "localhost" in callback or "127.0.0.1" in callback,
+        "Providers reject a non-https callback unless it is localhost.",
+        "Serve Tony over https, or set TONY_BASE_URL to the public https origin.")
+    add("callback path", True, "The provider must allow /oauth/callback on that host exactly.")
+
+    cid, secret = _oauth._client_creds(spec)
+    add("client id", bool(cid), "Present." if cid else "Missing.",
+        f"Set {spec.auth.client_id_env or spec.slug.upper() + '_CLIENT_ID'} on the server, "
+        f"or paste it once at /providers.")
+    add("client secret", bool(secret), "Present." if secret else "Missing.",
+        f"Set {spec.auth.client_secret_env or spec.slug.upper() + '_CLIENT_SECRET'}, "
+        "or paste it once at /providers.")
+    add("scopes", bool(spec.auth.scopes),
+        " ".join(spec.auth.scopes) or "No scopes declared.",
+        "Add the scopes this app needs; an empty scope list grants nothing.")
+    add("authorize endpoint", bool(spec.auth.authorize_url), spec.auth.authorize_url or "Missing.",
+        "The app manifest needs an authorize_url.")
+    add("token endpoint", bool(spec.auth.token_url), spec.auth.token_url or "Missing.",
+        "The app manifest needs a token_url.")
+
+    # offline access is what makes a connection survive the first hour
+    params = spec.auth.authorize_params or {}
+    if spec.slug in _oauth.GOOGLE_FAMILY:
+        add("offline access", params.get("access_type") == "offline",
+            f"authorize_params.access_type = {params.get('access_type', '(unset)')}",
+            "Google only returns a refresh token when access_type=offline is sent. "
+            "Without it the connection dies in about an hour and cannot refresh.")
+
+    ws, _demo = workspace_from_request(request)
+    with session() as s:
+        acct = s.scalar(select(ConnectedAccount).where(
+            ConnectedAccount.workspace_id == ws,
+            ConnectedAccount.app_slug == spec.slug))
+        connection = public_redact(acct) if acct is not None else None
+        last_error = (acct.last_error if acct is not None else "") or ""
+    if connection:
+        add("existing connection", connection.get("status") == "active",
+            f"Status is {connection.get('status')}. {last_error}".strip(),
+            "Reconnect this app to replace the grant." if connection.get("status") != "active" else "")
+
+    blocking = [c for c in checks if not c["ok"]]
+    return {
+        "app": spec.slug,
+        "auth_type": "oauth2",
+        "ready": not blocking,
+        "callback": callback,
+        "provider_setup": spec.docs or "",
+        "checks": checks,
+        "connection": connection,
+        "next": ("Connect: GET /v1/connections/" + spec.slug + "/start") if not blocking
+                else blocking[0]["fix"],
+    }
+
+
 @router.get("/connections")
 def list_connections(request: Request, entity_id: str = "") -> dict[str, Any]:
     ws, _demo = workspace_from_request(request)
@@ -510,7 +599,8 @@ async def connect_start(app_slug: str, request: Request, entity_id: str = "defau
         })
     _entity(ws, entity_id)
     try:
-        session_id, url = await start_oauth(ws, entity_id, spec, redirect_after, new_account=new_account)
+        session_id, url = await start_oauth(ws, entity_id, spec, redirect_after,
+                                            new_account=new_account, request=request)
     except OAuthError as exc:
         return JSONResponse(status_code=409, content={
             "detail": str(exc),

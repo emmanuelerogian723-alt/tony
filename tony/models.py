@@ -87,6 +87,8 @@ class ConnectedAccount(Base):
     scopes: Mapped[str] = mapped_column(Text, default="")
     credentials_enc: Mapped[str] = mapped_column(Text, default="")
     meta_json: Mapped[str] = mapped_column(Text, default="{}")
+    # Human-readable reason the last refresh/connection attempt failed.
+    last_error: Mapped[str] = mapped_column(String(300), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -103,6 +105,8 @@ class AuthSession(Base):
     code_verifier: Mapped[str] = mapped_column(String(128), default="")
     redirect_after: Mapped[str] = mapped_column(String(400), default="/app")
     new_account: Mapped[bool] = mapped_column(Boolean, default=False)
+    # The exact callback sent to the provider; the token exchange must repeat it.
+    redirect_uri: Mapped[str] = mapped_column(String(400), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     consumed: Mapped[bool] = mapped_column(Boolean, default=False)
 
